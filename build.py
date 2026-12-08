@@ -31,7 +31,7 @@ TRUSTED = ('https://releases.libreelec.tv/', 'https://github.com/CoreELEC/CoreEL
            'https://addons.coreelec.org/Amlogic-ng/21.3/', 'https://addons.coreelec.org/Amlogic-ne/21.3/')
 ADDON_ID = re.compile(r'[a-z0-9][a-z0-9._-]{0,127}')
 SECTOR = 512
-ENABLE_UNIT = 'openfactory-kodi-addons.service'
+MIN_STORAGE = 256 * 1024**2  # with 4 KiB blocks, room to grow online to large cards
 
 
 def digest(path):
@@ -239,16 +239,22 @@ def validate_overlay(path):
                 raise ValueError('Overlay contains a special file')
 
 
-def enable_unit(tree, ids):
-    """First boot: Kodi registers copied add-ons disabled, so enable them through its local JSON-RPC."""
+def firstboot(tree, ids):
+    """One-shot units run from STORAGE (a systemd unit path on LibreELEC and CoreELEC):
+    grow STORAGE to the whole card, and enable the copied add-ons through Kodi's local
+    JSON-RPC, since Kodi registers add-ons it finds on disk as disabled."""
     state = tree / '.config/openfactory'
     state.mkdir(parents=True, exist_ok=True)
-    (state / 'kodi-addons.json').write_text(json.dumps(ids, indent=2) + '\n')
-    (state / 'enable-kodi-addons.py').write_text((ROOT / 'firstboot/enable-kodi-addons.py').read_text())
     units = tree / '.config/system.d'
     (units / 'kodi.service.wants').mkdir(parents=True, exist_ok=True)
-    (units / ENABLE_UNIT).write_text((ROOT / 'firstboot' / ENABLE_UNIT).read_text())
-    (units / 'kodi.service.wants' / ENABLE_UNIT).symlink_to('/storage/.config/system.d/' + ENABLE_UNIT)
+    jobs = {'openfactory-grow-storage.service': 'grow-storage.sh'}
+    if ids:
+        (state / 'kodi-addons.json').write_text(json.dumps(ids, indent=2) + '\n')
+        jobs['openfactory-kodi-addons.service'] = 'enable-kodi-addons.py'
+    for unit, script in jobs.items():
+        shutil.copyfile(ROOT / 'firstboot' / script, state / script)
+        shutil.copyfile(ROOT / 'firstboot' / unit, units / unit)
+        (units / 'kodi.service.wants' / unit).symlink_to('/storage/.config/system.d/' + unit)
 
 
 def storage_tree(work, addon_entries, cache, overlay):
@@ -262,32 +268,29 @@ def storage_tree(work, addon_entries, cache, overlay):
             raise ValueError('Owner files already define add-on ' + entry['id'])
     addons.mkdir(parents=True, exist_ok=True)
     record = install_addons(addon_entries, addons, cache)
-    if addon_entries:
-        enable_unit(tree, [e['id'] for e in addon_entries])
-    (tree / '.please_resize_me').touch()
+    firstboot(tree, [e['id'] for e in addon_entries])
     return tree, record
 
 
 def filesystem_options(partition):
-    """Recreate STORAGE with upstream's own UUID, label, features and geometry."""
+    """Recreate STORAGE with upstream's own UUID (the boot arguments name it), label and features."""
     info = subprocess.check_output(['dumpe2fs', '-h', str(partition)], stderr=subprocess.DEVNULL, text=True)
     field = dict(line.split(':', 1) for line in info.splitlines() if ':' in line)
     return {'uuid': field['Filesystem UUID'].strip(), 'label': field['Filesystem volume name'].strip(),
-        'features': ','.join(field['Filesystem features'].split()),
-        'block': field['Block size'].strip(), 'inode': field['Inode size'].strip()}
+        'features': ','.join(field['Filesystem features'].split()), 'inode': field['Inode size'].strip()}
 
 
 def rebuild(image, table, storage_part, tree, work, *, gpt):
-    """Replace STORAGE with a filesystem holding the tree; upstream still grows it on first boot."""
+    """Replace STORAGE with a filesystem holding the tree; first boot grows it online."""
     original = work / 'storage.orig'
     with image.open('rb') as src, original.open('wb') as out:
         src.seek(storage_part['start'] * SECTOR)
         out.write(src.read(storage_part['size'] * SECTOR))
     opts = filesystem_options(original)
     used = sum(p.stat().st_size + 4096 for p in tree.rglob('*') if p.is_file() and not p.is_symlink())
-    size = max(storage_part['size'] * SECTOR, (used * 5 // 4 + 64 * 1024**2) // 1024**2 * 1024**2)
+    size = max(MIN_STORAGE, (used * 5 // 4 + 64 * 1024**2) // 1024**2 * 1024**2)
     fs = work / 'storage.ext4'
-    run('mke2fs', '-q', '-F', '-t', 'ext4', '-O', 'none,' + opts['features'], '-b', opts['block'],
+    run('mke2fs', '-q', '-F', '-t', 'ext4', '-O', 'none,' + opts['features'], '-b', '4096',
         '-I', opts['inode'], '-L', opts['label'], '-U', opts['uuid'], '-E', 'root_owner=0:0',
         '-d', tree, fs, str(size // 1024) + 'k')
     run('e2fsck', '-fn', fs, stdout=subprocess.DEVNULL)

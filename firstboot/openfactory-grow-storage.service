@@ -1,0 +1,11 @@
+[Unit]
+Description=Grow the STORAGE partition to the end of the card
+Before=kodi.service
+ConditionPathExists=!/storage/.config/openfactory/storage.grown
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /storage/.config/openfactory/grow-storage.sh
+
+[Install]
+WantedBy=kodi.service
