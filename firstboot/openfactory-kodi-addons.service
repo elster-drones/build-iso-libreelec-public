@@ -1,0 +1,12 @@
+[Unit]
+Description=Enable the Kodi add-ons installed with this image
+After=kodi.service
+ConditionPathExists=!/storage/.config/openfactory/kodi-addons.enabled
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /storage/.config/openfactory/enable-kodi-addons.py
+TimeoutStartSec=15min
+
+[Install]
+WantedBy=kodi.service

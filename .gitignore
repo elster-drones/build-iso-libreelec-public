@@ -1,0 +1,6 @@
+.cache/
+.tvbox-*/
+output/
+__pycache__/
+config/tvbox.json
+config/storage/
